@@ -6,6 +6,10 @@ http {
     # Load njs validation script
     js_import validate_model from /etc/nginx/validate_model.js;
 
+    # Per-request outcome label written by validate_model.js. js_set makes the
+    # variable lazy: nginx calls validate_model.outcome(r) at access-log time.
+    js_set $proxy_outcome validate_model.outcome;
+
     # Limit request body size (prevents memory exhaustion from oversized payloads)
     client_max_body_size 10m;
 
@@ -14,6 +18,16 @@ http {
 
     # Rate limiting zone: 30 requests/second per client IP
     limit_req_zone $binary_remote_addr zone=agent:10m rate=30r/s;
+
+    # Combined access log with upstream metadata and per-request outcome label.
+    # $upstream_status is set when proxy_pass runs (e.g. /search/*) but stays "-"
+    # when /inference/ uses js_content and forwards via njs subrequests.
+    # $proxy_outcome covers the inference path — see validate_model.js.
+    log_format inference_combined '$remote_addr - $remote_user [$time_local] '
+                                  '"$request" $status $body_bytes_sent '
+                                  '"$http_referer" "$http_user_agent" '
+                                  'ups=$upstream_status urt=$upstream_response_time '
+                                  'outcome=$proxy_outcome';
 
     # Local-only stub_status endpoint for nginx-prometheus-exporter. On a
     # separate listener so it never conflicts with the public proxy paths
@@ -32,6 +46,8 @@ http {
 
     server {
         listen 80;
+
+        access_log /dev/stdout inference_combined;
 
         # Default deny — block any path not explicitly handled below
         location / {

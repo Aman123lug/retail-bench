@@ -1,6 +1,8 @@
 """Tests for ProxyClient — covers per-attempt request logging."""
 
 import json
+import os
+import tempfile
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -127,3 +129,120 @@ def test_request_log_disabled_when_no_file(monkeypatch):
     rl.record_attempt("POST", "/inference/chat", 0, 100.0, status_code=200)
     rl.record("POST", "/inference/chat", duration_ms=100.0, status_code=200)
     # No assertions on file content — call must just not raise.
+
+
+class TestRequestLog:
+    """Tests for proxy call request logging."""
+
+    def test_inference_body_preserved(self):
+        with tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False) as f:
+            path = f.name
+        try:
+            log = RequestLog(log_file=path)
+            messages = [{"role": "user", "content": "very long prompt..."}]
+            log.record(
+                method="POST",
+                path="/inference/chat/completions",
+                json_data={
+                    "model": "gpt-4",
+                    "messages": messages,
+                    "temperature": 0.7,
+                },
+                status_code=200,
+                duration_ms=2000.0,
+            )
+
+            with open(path) as f:
+                entry = json.loads(f.readline())
+
+            assert entry["json_data"]["messages"] == messages
+            assert entry["json_data"]["model"] == "gpt-4"
+            assert entry["json_data"]["temperature"] == 0.7
+        finally:
+            os.unlink(path)
+
+    def test_large_response_preserved(self):
+        with tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False) as f:
+            path = f.name
+        try:
+            log = RequestLog(log_file=path)
+            large_body = {"data": "x" * 3000}
+            log.record(
+                method="GET",
+                path="/search/find_product",
+                status_code=200,
+                response_body=large_body,
+                duration_ms=100.0,
+            )
+
+            with open(path) as f:
+                entry = json.loads(f.readline())
+
+            assert entry["response"] == large_body
+            assert "response_truncated" not in entry
+            assert "response_length" not in entry
+        finally:
+            os.unlink(path)
+
+    def test_find_product_extracts_result_ids_alongside_full_response(self):
+        with tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False) as f:
+            path = f.name
+        try:
+            log = RequestLog(log_file=path)
+            large_results = [
+                {"product_id": f"pid-{i}", "title": "x" * 300, "price": 100.0}
+                for i in range(10)
+            ]
+            log.record(
+                method="GET",
+                path="/search/find_product",
+                params={"q": "laptop"},
+                status_code=200,
+                response_body=large_results,
+                duration_ms=100.0,
+            )
+
+            with open(path) as f:
+                entry = json.loads(f.readline())
+
+            assert entry["response"] == large_results
+            assert entry["result_product_ids"] == [f"pid-{i}" for i in range(10)]
+            assert "response_truncated" not in entry
+        finally:
+            os.unlink(path)
+
+    def test_inference_response_preserves_usage_for_judge(self):
+        """Regression: judge reads response.usage.completion_tokens; truncation
+        used to strip the entire response body, breaking token tracking."""
+        with tempfile.NamedTemporaryFile(suffix=".jsonl", delete=False) as f:
+            path = f.name
+        try:
+            log = RequestLog(log_file=path)
+            full_inference_response = {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "y" * 5000},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 800,
+                    "completion_tokens": 1200,
+                    "total_tokens": 2000,
+                },
+            }
+            log.record(
+                method="POST",
+                path="/inference/chat/completions",
+                status_code=200,
+                response_body=full_inference_response,
+                duration_ms=2500.0,
+            )
+
+            with open(path) as f:
+                entry = json.loads(f.readline())
+
+            assert entry["response"]["usage"]["completion_tokens"] == 1200
+            assert entry["response"]["choices"][0]["finish_reason"] == "stop"
+        finally:
+            os.unlink(path)

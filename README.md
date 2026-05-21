@@ -24,7 +24,12 @@ docker compose --profile test run --no-deps test --agent-file src/agent/agent_te
 
 docker compose --profile test run --no-deps test \
   --agent-file src/agent/agent_test.py \
-  --problem-file data/suites/all_combined.jsonl \
+  --problem-file data/suites/problem_suite_v3.json \
+  --max-workers 15
+
+docker compose --profile test run --no-deps test \
+  --agent-file src/agent/agent_test.py \
+  --problem-file data/suites/problem_suite_v3.json \
   --max-workers 15 \
   --skip-reasoning
 ```
