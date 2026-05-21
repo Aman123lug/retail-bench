@@ -12,7 +12,9 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, TypedDict
 
 # Search server URL for ProblemScorer product lookups — must be set BEFORE
 # importing ProblemScorer, which reads SEARCH_SERVER_URL at module level.
@@ -23,6 +25,7 @@ from src.agent.problem_scorer import ProblemScorer  # noqa: E402
 from src.agent.scoring import is_problem_successful, compute_aggregate  # noqa: E402
 from src.agent.reasoning_scorer import score_reasoning_quality  # noqa: E402
 from src.agent.scoring import reasoning_coefficient, blend_final_score  # noqa: E402
+from src.agent.types import AggregateScore, ScoreDict  # noqa: E402
 
 from retailbench.sandbox import (  # noqa: E402
     SANDBOX_IMAGE,
@@ -34,6 +37,41 @@ from retailbench.sandbox import (  # noqa: E402
 )
 
 DEFAULT_PROBLEM_FILE = "data/suites/problem_suite_v3.json"
+
+
+class ReasoningEntry(TypedDict):
+    score: float
+    explanation: str
+    model: str
+
+
+class ProblemScoreEntry(TypedDict):
+    index: int
+    query: str
+    category: str
+    scored: bool
+    passed: bool
+    score: ScoreDict | None
+    reasoning: ReasoningEntry | None
+
+
+class ReasoningSummary(TypedDict):
+    reasoning_quality: float
+    reasoning_coefficient: float
+    judge_inference_failed: int
+    judge_inference_total: int
+
+
+class ScoreRunResult(TypedDict):
+    final_score: float
+    agent: str
+    problem_file: str
+    run_index: int
+    skip_reasoning: bool
+    provider: str | None
+    problems: list[ProblemScoreEntry]
+    aggregate: AggregateScore | None
+    reasoning_summary: ReasoningSummary | None
 
 
 def _write_jsonl(problems: list[dict], output_path: Path) -> None:
@@ -58,18 +96,91 @@ def _resolve_inference_credentials() -> tuple[str | None, str | None, str | None
     return None, None, None
 
 
+def score_log_path(agent_path: Path, problem_path: Path, logs_dir: Path) -> tuple[Path, int]:
+    """Return the next available score log path and run index."""
+    prefix = f"{agent_path.stem}_{problem_path.stem}_"
+    run_index = 0
+    while (logs_dir / f"{prefix}{run_index}.json").exists():
+        run_index += 1
+    return logs_dir / f"{prefix}{run_index}.json", run_index
+
+
+def _problem_category(problem: dict) -> str:
+    return problem.get("category", "Product").lower()
+
+
+def _build_problem_entries(
+    problems: list[dict],
+    scored_by_query: dict[str, dict],
+    reasoning_by_query: dict[str, ReasoningEntry],
+) -> list[ProblemScoreEntry]:
+    """Merge suite problems with scored results (unscored → score null)."""
+    entries: list[ProblemScoreEntry] = []
+    for index, problem in enumerate(problems):
+        query = problem.get("query", "")
+        category = _problem_category(problem)
+        scored_item = scored_by_query.get(query)
+        score_dict = scored_item["score_dict"] if scored_item else None
+        scored = score_dict is not None
+        passed = is_problem_successful(score_dict, category) if scored else False
+        entries.append(
+            {
+                "index": index,
+                "query": query,
+                "category": category,
+                "scored": scored,
+                "passed": passed,
+                "score": score_dict,
+                "reasoning": reasoning_by_query.get(query),
+            }
+        )
+    return entries
+
+
+def write_score_log(path: Path, result: ScoreRunResult) -> None:
+    """Persist score run result as JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        "agent": result["agent"],
+        "problem_file": result["problem_file"],
+        "run_index": result["run_index"],
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "skip_reasoning": result["skip_reasoning"],
+        "provider": result["provider"],
+        "problems": result["problems"],
+        "aggregate": result["aggregate"],
+        "final_score": result["final_score"],
+    }
+    if result["reasoning_summary"] is not None:
+        payload["reasoning_summary"] = result["reasoning_summary"]
+    with open(path, "w") as f:
+        json.dump(payload, f, indent=2)
+
+
 def _score_output(
     output_file: Path,
     problems: list[dict],
+    *,
+    agent_stem: str,
+    problem_stem: str,
+    run_index: int,
     api_key: str | None = None,
     provider: str | None = None,
     skip_reasoning: bool = False,
-) -> float:
-    """Score agent output using ProblemScorer and reasoning judge.
+) -> ScoreRunResult:
+    """Score agent output using ProblemScorer and reasoning judge."""
 
-    Returns:
-        Score (0.0 - 1.0), or -1.0 on failure.
-    """
+    empty_result = ScoreRunResult(
+        final_score=-1.0,
+        agent=agent_stem,
+        problem_file=problem_stem,
+        run_index=run_index,
+        skip_reasoning=skip_reasoning,
+        provider=provider,
+        problems=[],
+        aggregate=None,
+        reasoning_summary=None,
+    )
 
     rewards = {}
     vouchers = {}
@@ -77,7 +188,7 @@ def _score_output(
     for p in problems:
         query = p.get("query", "")
         reward = p.get("reward")
-        category = p.get("category", "Product").lower()
+        category = _problem_category(p)
         if query and reward:
             attach_title_embeddings(reward, p.get("reward_title_embeddings"))
             rewards[query] = reward
@@ -131,7 +242,7 @@ def _score_output(
 
     if not scores:
         print("Warning: No problems scored", file=sys.stderr)
-        return -1.0
+        return empty_result
 
     agg = compute_aggregate(scores, total_problems=len(problems))
 
@@ -150,41 +261,70 @@ def _score_output(
     print(f"Field matching:    {agg['field_matching']:.3f}")
 
     success_rate = agg["success_rate"]
+    scored_by_query = {s["query"]: s for s in scores}
+    reasoning_by_query: dict[str, ReasoningEntry] = {}
+    reasoning_summary: ReasoningSummary | None = None
+    final_score = success_rate
 
-    if skip_reasoning or not api_key:
-        return success_rate
-
-    print()
-    print("Scoring reasoning quality...")
-    reasoning_scores = []
-    total_failed = 0
-    total_calls = 0
-    for i, dialogue in enumerate(dialogues):
-        query = scores[i]["query"]
-        short_query = query[:55] + "..." if len(query) > 55 else query
-        result = score_reasoning_quality(
-            dialogue, api_key=api_key, provider=provider or "openrouter"
-        )
-        reasoning_scores.append(result["score"])
-        total_failed += result["inference_failed"]
-        total_calls += result["inference_total"]
-        print(f"  [{result['score']:.1f}] {short_query}")
-
-    if reasoning_scores:
-        avg_quality = sum(reasoning_scores) / len(reasoning_scores)
-        coeff = reasoning_coefficient(avg_quality)
-        final_score = blend_final_score(success_rate, avg_quality)
-
+    if not skip_reasoning and api_key:
         print()
-        print(f"Reasoning quality: {avg_quality:.3f}")
-        print(f"Reasoning coeff:   {coeff:.3f}")
-        if total_failed > 0:
-            print(f"Judge failures:    {total_failed}/{total_calls}")
-        print()
-        print(f"Final score:       {final_score:.4f}  (success_rate {success_rate:.3f} × coefficient {coeff:.3f})")
-        return final_score
+        print("Scoring reasoning quality...")
+        reasoning_scores = []
+        total_failed = 0
+        total_calls = 0
+        for i, dialogue in enumerate(dialogues):
+            query = scores[i]["query"]
+            short_query = query[:55] + "..." if len(query) > 55 else query
+            result = score_reasoning_quality(
+                dialogue, api_key=api_key, provider=provider or "openrouter"
+            )
+            reasoning_scores.append(result["score"])
+            total_failed += result["inference_failed"]
+            total_calls += result["inference_total"]
+            reasoning_by_query[query] = {
+                "score": result["score"],
+                "explanation": result["explanation"],
+                "model": result["model"],
+            }
+            print(f"  [{result['score']:.1f}] {short_query}")
 
-    return success_rate
+        if reasoning_scores:
+            avg_quality = sum(reasoning_scores) / len(reasoning_scores)
+            coeff = reasoning_coefficient(avg_quality)
+            final_score = blend_final_score(success_rate, avg_quality)
+            reasoning_summary = {
+                "reasoning_quality": avg_quality,
+                "reasoning_coefficient": coeff,
+                "judge_inference_failed": total_failed,
+                "judge_inference_total": total_calls,
+            }
+
+            print()
+            print(f"Reasoning quality: {avg_quality:.3f}")
+            print(f"Reasoning coeff:   {coeff:.3f}")
+            if total_failed > 0:
+                print(f"Judge failures:    {total_failed}/{total_calls}")
+            print()
+            print(
+                f"Final score:       {final_score:.4f}  "
+                f"(success_rate {success_rate:.3f} × coefficient {coeff:.3f})"
+            )
+
+    problem_entries = _build_problem_entries(
+        problems, scored_by_query, reasoning_by_query
+    )
+
+    return ScoreRunResult(
+        final_score=final_score,
+        agent=agent_stem,
+        problem_file=problem_stem,
+        run_index=run_index,
+        skip_reasoning=skip_reasoning,
+        provider=provider,
+        problems=problem_entries,
+        aggregate=agg,
+        reasoning_summary=reasoning_summary,
+    )
 
 
 def run_test(
@@ -277,13 +417,29 @@ def run_test(
 
     print()
     print("Scoring results...")
-    return _score_output(
+
+    log_path, run_index = score_log_path(agent_path, problem_path, logs_dir)
+
+    score_result = _score_output(
         output_file,
         problems,
+        agent_stem=agent_path.stem,
+        problem_stem=problem_path.stem,
+        run_index=run_index,
         api_key=api_key,
         provider=provider,
         skip_reasoning=skip_reasoning,
     )
+
+    if score_result["final_score"] >= 0:
+        write_score_log(log_path, score_result)
+        try:
+            display_path = log_path.relative_to(Path.cwd())
+        except ValueError:
+            display_path = log_path
+        print(f"Score log: {display_path}")
+
+    return score_result["final_score"]
 
 
 def main():

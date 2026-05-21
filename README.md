@@ -23,8 +23,8 @@ sudo chown -R 1000:1000 .../retail-bench/logs
 docker compose --profile test run --no-deps test --agent-file src/agent/agent_test.py
 
 docker compose --profile test run --no-deps test \
-  --agent-file src/agent/agent_test.py \
-  --problem-file data/suites/problem_suite_v3.json \
+  --agent-file src/agent/agent_3.py \
+  --problem-file data/suites/combined_30_1.jsonl \
   --max-workers 15
 
 docker compose --profile test run --no-deps test \
@@ -41,6 +41,8 @@ If `search-server` and `proxy` are already up from another clone on the same Doc
 - `--problem-file data/suites/problem_suite_v3.json` (default)
 - `--skip-reasoning` — skip the extra LLM judge pass on trajectories
 - `--max-workers`, `--timeout` — passed through to the sandbox
+
+After scoring, the test runner writes structured results to **`logs/{agent}_{suite}_{run_index}.json`** (e.g. `logs/agent_test_problem_suite_v3_0.json`). Each file includes per-problem scores, aggregate metrics, and `final_score`. Re-running the same agent and suite increments `run_index` (`_1.json`, `_2.json`, …).
 
 ### Batch evaluation (multiple suites)
 
