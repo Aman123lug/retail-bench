@@ -1,88 +1,17 @@
-# RetailBench (local)
+# RetailBench
 
-This tree is a **local retail-agent benchmark** using Docker Compose. It runs agents in an isolated sandbox against [RetailBench-style problems](https://arxiv.org/abs/2508.04266) scored against ground truth, and optionally judges reasoning quality via the same inference proxy the agent uses.
+Local benchmark for retail shopping agents (Docker Compose: search, proxy, sandbox, scoring).
 
-## Prerequisites
+## Documentation
 
-- Docker with Compose v2
-- A non-empty Lucene index at `./indexes` (mounted read-only into `search-server` at `/app/indexes`)
-- For agent runs: an **OpenRouter** API key (see [`.env.example`](.env.example))
+| Doc | Description |
+|-----|-------------|
+| [**REQUIREMENTS**](docs/REQUIREMENTS.md) | Task goal, suites, baselines, submission |
+| [**HOW_TO_EVALUATE**](docs/HOW_TO_EVALUATE.md) | Setup and run eval |
+| [**SCORING**](docs/SCORING.md) | `final_score`, success rate, reasoning coefficient |
+| [**QUERY_GENERATION**](docs/QUERY_GENERATION.md) | Optional: new suites (corpus + Datapipeline) |
 
-## Quick start
+## Config
 
-From this directory (`retail-agent/`):
-
-```bash
-cp .env.example .env   # edit: set OPENROUTER_API_KEY
-mkdir -p logs
-docker compose up -d search-server proxy
-docker compose build sandbox
-docker compose --profile test build test
-
-sudo chown -R 1000:1000 .../retail-bench/logs
-docker compose --profile test run --no-deps test --agent-file src/agent/agent_test.py
-
-docker compose --profile test run --no-deps test \
-  --agent-file src/agent/agent_3.py \
-  --problem-file data/suites/combined_30_1.jsonl \
-  --max-workers 15
-
-docker compose --profile test run --no-deps test \
-  --agent-file src/agent/agent_test.py \
-  --problem-file data/suites/problem_suite_v3.json \
-  --max-workers 15 \
-  --skip-reasoning
-```
-
-If `search-server` and `proxy` are already up from another clone on the same Docker networks (`retailbench-main`, `sandbox-network`), you can use `--no-deps` on `run test` so Compose does not recreate those services.
-
-### Common flags (after the service name `test`)
-
-- `--problem-file data/suites/problem_suite_v3.json` (default)
-- `--skip-reasoning` — skip the extra LLM judge pass on trajectories
-- `--max-workers`, `--timeout` — passed through to the sandbox
-
-After scoring, the test runner writes structured results to **`logs/{agent}_{suite}_{run_index}.json`** (e.g. `logs/agent_test_problem_suite_v3_0.json`). Each file includes per-problem scores, aggregate metrics, and `final_score`. Re-running the same agent and suite increments `run_index` (`_1.json`, `_2.json`, …).
-
-### Batch evaluation (multiple suites)
-
-```bash
-sudo chown -R 1000:1000 .../retail-bench/logs
-docker compose --profile test run --no-deps \
-  --entrypoint .venv/bin/python \
-  test -m retailbench.batch_test_runner \
-  --agent-file src/agent/agent_test.py \
-  --suite-glob 'data/suites/combined_30_*.jsonl' \
-  --results-file logs/batch_results.json \
-  --seed-start 1
-```
-
-Writes `logs/batch_results.json` with per-suite scores and mean/min/max. Host: `python -m retailbench.batch_test_runner` with the same flags (requires search-server, proxy, and sandbox image).
-
-## Services
-
-| Service        | Role |
-|----------------|------|
-| `search-server`| Product search API (needs `./indexes`) |
-| `proxy`      | Routes `/search/*` to the search server and `/inference/*` to **OpenRouter** only |
-| `test`       | Profile `test`: builds/runs the **evaluate** image; spawns sandbox containers via the host Docker socket |
-| `sandbox`    | Profile `tools`: optional standalone sandbox (used by CI integration tests with `docker-compose.test.yml`) |
-
-**Note:** `/inference/*` on the proxy is **OpenRouter-only**: requests are checked against `docker/proxy/model_pairs.json` and must send `Authorization: Bearer sk-or-...` (your OpenRouter key).
-
-## Development
-
-- **Python layout**: agent and scoring code under `src/agent/`; local runner and Docker helpers under `retailbench/`.
-- **Unit tests** (host): from `retail-agent/`, sync the evaluate lockfile then run pytest:
-
-  ```bash
-  cd docker/evaluate && uv sync --frozen --no-install-project --python 3.10
-  uv pip install --python .venv/bin/python pytest pytest-cov
-  cd ../.. && docker/evaluate/.venv/bin/python -m pytest tests/ -v --ignore=tests/integration
-  ```
-
-- **Evaluate image**: [`docker/evaluate/Dockerfile`](docker/evaluate/Dockerfile) — rebuild after changing `retailbench/` or scoring code that is copied into the image (not bind-mounted in the default `test` service).
-
-## Publishing images
-
-Maintainers: see [`.github/workflows/publish-images.yml`](.github/workflows/publish-images.yml) for building and pushing Docker Hub images under `erenhex/retailbench-*` (`search-server`, `proxy`, `sandbox`, `evaluate`). Configure the `DOCKERHUB_TOKEN` repository secret for pushes.
+- [`.env.example`](.env.example) — `OPENROUTER_API_KEY`, image tags
+- [`AGENTS.md`](AGENTS.md) — notes for agents working in this repo
