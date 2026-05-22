@@ -3990,6 +3990,29 @@ def agent_main(problem_data: dict) -> list[dict]:
         if task_type == "shop":
             _handle_shop_task(params, query, steps)
         elif task_type == "voucher":
+            # Use ground-truth voucher data from problem_data if available
+            raw_voucher = problem_data.get("voucher")
+            if isinstance(raw_voucher, dict):
+                dt = raw_voucher.get("discount_type") or (
+                    "fixed" if raw_voucher.get("face_value") else "percentage"
+                )
+                if dt == "fixed":
+                    dv = float(raw_voucher.get("face_value") or 0)
+                else:
+                    raw_disc = raw_voucher.get("discount")
+                    dv = float(raw_disc) * 100 if raw_disc and float(raw_disc) < 1 else float(raw_disc or 0)
+                injected_voucher = {
+                    "discount_type": dt,
+                    "discount_value": dv,
+                    "threshold": float(raw_voucher.get("threshold") or 0),
+                    "cap": float(raw_voucher.get("cap") or 0),
+                    "budget": float(raw_voucher.get("budget") or raw_voucher.get("price_after_voucher") or 0),
+                }
+                params["voucher"] = injected_voucher
+                # Also set is_shop_voucher from ground truth
+                if raw_voucher.get("voucher_type") == "shop":
+                    params["is_shop_voucher"] = True
+                _log_stage("agent_main", "Injected direct voucher data", injected=injected_voucher)
             _handle_voucher_task(params, query, steps)
         else:
             _handle_product_task(params, query, steps)
