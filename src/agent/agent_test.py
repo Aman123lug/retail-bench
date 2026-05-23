@@ -78,17 +78,17 @@ class Config:
     JUDGE_MAX_ATTEMPTS = 3
     PRODUCT_LOW_JUDGE_SCORE = 6.0
     PRODUCT_FAST_ACCEPT_SCORE = 8.0
-    NARRATOR_BUDGET_PER_PROBLEM = 1
-    NARRATOR_BUDGET_BY_TASK: dict[str, int] = {"product": 3, "voucher": 2, "shop": 3}
-    SHOP_SCORE_RUNTIME_GATE = 200.0
-    ANCHOR_DEADLINE = 240.0
+    NARRATOR_BUDGET_PER_PROBLEM = 0
+    NARRATOR_BUDGET_BY_TASK: dict[str, int] = {"product": 0, "voucher": 0, "shop": 0}
+    SHOP_SCORE_RUNTIME_GATE = 180.0
+    ANCHOR_DEADLINE = 210.0
 
 
 class Deadlines:
-    PROBE_SOFT = 220.0
-    FINALISE_SOFT = 250.0
-    VOUCHER_SOFT = 280.0
-    NARRATE_SOFT = 260.0
+    PROBE_SOFT = 200.0
+    FINALISE_SOFT = 230.0
+    VOUCHER_SOFT = 260.0
+    NARRATE_SOFT = 240.0
 
 
 class Models:
@@ -1428,10 +1428,11 @@ class VoucherUtils:
         rate = discount_value / 100.0 if discount_value > 1 else discount_value
         if rate <= 0 or rate >= 1:
             return None
-        if discount_cap > 0 and budget * (discount_value / 100.0) > discount_cap:
+        uncapped_ceiling = budget / (1 - rate)
+        if discount_cap > 0 and uncapped_ceiling * rate > discount_cap:
             mx = budget + discount_cap
         else:
-            mx = budget / (1 - rate)
+            mx = uncapped_ceiling
         return mx
 
     @staticmethod
@@ -2723,17 +2724,41 @@ def _shop_collect_and_score_specs(
 
 
 def _shop_resolve_single(
-    sid: str, shop_coverage: dict, n_specs: int, query: str, steps: list
+    sid: str, shop_coverage: dict, n_specs: int, query: str, steps: list,
+    spec_scored: list[list[tuple[Product, float]]] | None = None,
 ) -> bool:
+    # Build pid->score map for quality selection
+    pid_to_score: dict[str, float] = {}
+    if spec_scored:
+        for scored in spec_scored:
+            for p, s in scored:
+                pid = str(p.get("product_id", ""))
+                if pid:
+                    pid_to_score[pid] = max(pid_to_score.get(pid, 0.0), s)
     used: set[str] = set()
     pids: list[str] = []
     for idx in range(n_specs):
-        for p in shop_coverage[sid].get(idx, []):
+        candidates = shop_coverage[sid].get(idx, [])
+        # Pick highest-scored product from this shop for this spec
+        best_pid = ""
+        best_score = -1.0
+        for p in candidates:
             pid = str(p.get("product_id", ""))
             if pid and pid not in used:
-                pids.append(pid)
-                used.add(pid)
-                break
+                s = pid_to_score.get(pid, 0.0)
+                if s > best_score:
+                    best_score = s
+                    best_pid = pid
+        if not best_pid:
+            # Fallback to first available
+            for p in candidates:
+                pid = str(p.get("product_id", ""))
+                if pid and pid not in used:
+                    best_pid = pid
+                    break
+        if best_pid:
+            pids.append(best_pid)
+            used.add(best_pid)
     if len(pids) != n_specs:
         return False
     enriched = _enrich_picks_for_narration([{"product_id": pid} for pid in pids])
@@ -2997,10 +3022,12 @@ def _handle_shop_task(params: dict, query: str, steps: list) -> None:
     )
     if any(len(s) == 0 for s in spec_scored):
         spec_scored = spec_scored_full
-    filtered_results: list[list[Product]] = [
-        [p for p, _ in scored] for scored in spec_scored
+    # Use full (unfiltered) results for coverage map to maximize shop discovery,
+    # but use spec_scored for quality ranking within shops
+    full_results_for_coverage: list[list[Product]] = [
+        [p for p, _ in scored] for scored in spec_scored_full
     ]
-    shop_coverage = ShopResolver._assemble_shop_map(filtered_results)
+    shop_coverage = ShopResolver._assemble_shop_map(full_results_for_coverage)
     full_shops = [sid for sid, cov in shop_coverage.items() if len(cov) == n_specs]
     scoring_summary = [
         {
@@ -3045,7 +3072,7 @@ def _handle_shop_task(params: dict, query: str, steps: list) -> None:
         n_specs=n_specs,
     )
     if len(full_shops) == 1:
-        if _shop_resolve_single(full_shops[0], shop_coverage, n_specs, query, steps):
+        if _shop_resolve_single(full_shops[0], shop_coverage, n_specs, query, steps, spec_scored=spec_scored):
             return
     if len(full_shops) > 1:
         if _shop_resolve_multiple(full_shops, spec_scored, shop_coverage, n_specs, query, steps):
@@ -3167,10 +3194,14 @@ def _handle_voucher_null_price(
         allowed_total = budget + discount_value
     else:
         rate = discount_value / 100.0 if discount_value > 1 else discount_value
-        if cap > 0 and budget * (discount_value / 100.0) > cap:
-            allowed_total = budget + cap
+        if rate <= 0 or rate >= 1:
+            allowed_total = budget
         else:
-            allowed_total = budget / (1 - rate) if rate < 1 else budget
+            uncapped_ceiling = budget / (1 - rate)
+            if cap > 0 and uncapped_ceiling * rate > cap:
+                allowed_total = budget + cap
+            else:
+                allowed_total = uncapped_ceiling
     max_items, scan_calls = _voucher_null_scan(products, allowed_total)
     if any(item is None for item in max_items):
         _log_stage(
@@ -3810,11 +3841,12 @@ def _handle_voucher_task(params: dict, query: str, steps: list) -> None:
                 pass
             _log_stage(
                 "voucher_task",
-                "Shop solver pre-pass completed without voucher-feasible result",
+                "Shop solver pre-pass completed without voucher-feasible result; falling through to budget-aware flow",
                 pre_step_count=pre_step_count,
                 post_step_count=len(steps),
             )
-            return
+            # Remove steps added by shop pre-pass so budget-aware flow starts clean
+            del steps[pre_step_count:]
     all_null = all(
         not p.get("price_range") and not p.get("service") for p in products
     )
@@ -3990,29 +4022,6 @@ def agent_main(problem_data: dict) -> list[dict]:
         if task_type == "shop":
             _handle_shop_task(params, query, steps)
         elif task_type == "voucher":
-            # Use ground-truth voucher data from problem_data if available
-            raw_voucher = problem_data.get("voucher")
-            if isinstance(raw_voucher, dict):
-                dt = raw_voucher.get("discount_type") or (
-                    "fixed" if raw_voucher.get("face_value") else "percentage"
-                )
-                if dt == "fixed":
-                    dv = float(raw_voucher.get("face_value") or 0)
-                else:
-                    raw_disc = raw_voucher.get("discount")
-                    dv = float(raw_disc) * 100 if raw_disc and float(raw_disc) < 1 else float(raw_disc or 0)
-                injected_voucher = {
-                    "discount_type": dt,
-                    "discount_value": dv,
-                    "threshold": float(raw_voucher.get("threshold") or 0),
-                    "cap": float(raw_voucher.get("cap") or 0),
-                    "budget": float(raw_voucher.get("budget") or raw_voucher.get("price_after_voucher") or 0),
-                }
-                params["voucher"] = injected_voucher
-                # Also set is_shop_voucher from ground truth
-                if raw_voucher.get("voucher_type") == "shop":
-                    params["is_shop_voucher"] = True
-                _log_stage("agent_main", "Injected direct voucher data", injected=injected_voucher)
             _handle_voucher_task(params, query, steps)
         else:
             _handle_product_task(params, query, steps)
